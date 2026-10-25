@@ -22,38 +22,64 @@ const doUserTask = async (cloudClient, logger) => {
   logger.info(`个人签到任务: 获得 ${netdiskBonus}M 空间`);
 };
 
+const isTransientNetworkError = (e) => {
+  const code = e && e.code;
+  const message = String((e && (e.message || e)) || "");
+  return (
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    /ECONNRESET|ETIMEDOUT|Can not get session/i.test(message)
+  );
+};
+
 const run = async (userName, password, userSizeInfoMap, logger) => {
   if (userName && password) {
     const before = Date.now();
-    try {
-      logger.log("开始执行");
-      const cloudClient = new CloudClient({
-        username: userName,
-        password,
-        token: new FileTokenStore(`${tokenDir}/${userName}.json`),
-      });
-      const beforeUserSizeInfo = await cloudClient.getUserSizeInfo();
-      userSizeInfoMap.set(userName, {
-        cloudClient,
-        userSizeInfo: beforeUserSizeInfo,
-        logger,
-      });
-      await Promise.all([doUserTask(cloudClient, logger)]);
-    } catch (e) {
-      if (e.response) {
-        logger.log(`请求失败: ${e.response.statusCode}, ${e.response.body}`);
-      } else {
-        logger.error(e);
+    const maxAttempts = 3;
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        if (attempt === 1) {
+          logger.log("开始执行");
+        } else {
+          logger.log(`开始执行（第 ${attempt}/${maxAttempts} 次尝试）`);
+        }
+        const cloudClient = new CloudClient({
+          username: userName,
+          password,
+          token: new FileTokenStore(`${tokenDir}/${userName}.json`),
+        });
+        const beforeUserSizeInfo = await cloudClient.getUserSizeInfo();
+        userSizeInfoMap.set(userName, {
+          cloudClient,
+          userSizeInfo: beforeUserSizeInfo,
+          logger,
+        });
+        await Promise.all([doUserTask(cloudClient, logger)]);
+        lastError = null;
+        break;
+      } catch (e) {
+        lastError = e;
+        userSizeInfoMap.delete(userName);
+        if (e.response) {
+          logger.log(`请求失败: ${e.response.statusCode}, ${e.response.body}`);
+        } else {
+          logger.error(e);
+        }
+        if (isTransientNetworkError(e) && attempt < maxAttempts) {
+          logger.error("网络异常，60 秒后重试");
+          await delay(60000);
+          continue;
+        }
+        if (isTransientNetworkError(e)) {
+          logger.error("请求超时");
+        }
+        break;
       }
-      if (e.code === "ECONNRESET" || e.code === "ETIMEDOUT") {
-        logger.error("请求超时");
-        throw e;
-      }
-    } finally {
-      logger.log(
-        `执行完毕, 耗时 ${((Date.now() - before) / 1000).toFixed(2)} 秒`
-      );
     }
+    logger.log(
+      `执行完毕, 耗时 ${((Date.now() - before) / 1000).toFixed(2)} 秒`
+    );
   }
 };
 
